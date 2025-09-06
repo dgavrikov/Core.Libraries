@@ -10,6 +10,7 @@ namespace KafkaLibrary.Services
     {
         private readonly ILogger _logger;
         private readonly IGatewayMessageHandler<K, M> _handler;
+        private Task _consumerTask;
         private CancellationTokenSource _cts;
         private ConsumerConfig _consumerConfig;
         private readonly KafkaSubscribeSection _subscribeSection;
@@ -36,29 +37,30 @@ namespace KafkaLibrary.Services
 
         public Task StartAsync(CancellationToken cancellationToken)
         {
-            _cts = new CancellationTokenSource();
-            Task.Run(StartConsume, _cts.Token);
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _consumerTask = StartConsume(_cts.Token);
             _logger.LogInformation($"{GetType().Name} запущен.");
             return Task.CompletedTask;
         }
 
-        private async void StartConsume()
+        private async Task StartConsume(CancellationToken cancellationToken)
         {
             using var consumer = new ConsumerBuilder<K, M>(_consumerConfig).Build();
-            consumer.Subscribe(_subscribeSection.Topic);
+            consumer.Subscribe(_subscribeSection.Topics);
 
-            while (!_cts.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested)
             {
                 try
                 {
-                    var consumeResult = consumer.Consume(_cts.Token);
-                    _logger.LogInformation($"Получили сообзение из топика:{_subscribeSection.Topic}");
-                    _logger.LogDebug($"Cообщение '{consumeResult.Message.Value}' at: '{consumeResult.TopicPartitionOffset}'.");
+                    var consumeResult = consumer.Consume(cancellationToken);
+                    //TODO: поправить на Join(,)
+                    _logger.LogInformation($"Получили сообщение из топика: {_subscribeSection.Topics.First()}");
+                    _logger.LogDebug($"Сообщение '{consumeResult.Message.Value}' at: '{consumeResult.TopicPartitionOffset}'.");
 
                     var sw = Stopwatch.StartNew();
-                    await _handler.Handle(consumeResult.Message, _cts.Token);
+                    await _handler.Handle(consumeResult.Message, cancellationToken).ConfigureAwait(false);
 
-                    if ((bool)!_consumerConfig.EnableAutoCommit /*&& consumeResult.Offset % commitPeriod == 0*/)
+                    if (_consumerConfig.EnableAutoCommit == null || (bool)!_consumerConfig.EnableAutoCommit) //(!_consumerConfig.EnableAutoCommit)
                     {
                         try
                         {
@@ -75,27 +77,43 @@ namespace KafkaLibrary.Services
                 }
                 catch (ConsumeException e)
                 {
-                    _logger.LogError($"Error occured: {e.Error.Reason}");
+                    _logger.LogError(e, $"Error occured: {e.Error.Reason}");
                 }
                 catch (OperationCanceledException)
                 {
-                    consumer.Close();
+                    // Graceful shutdown
                     break;
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError($"Unhandled Exception: {ex.Message}");
-                    consumer.Close();
+                    _logger.LogError(ex, $"Unhandled Exception: {ex.Message}");
                     break;
                 }
             }
+
+            try
+            {
+                consumer.Close();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Ошибка при закрытии consumer");
+            }
         }
 
-        public Task StopAsync(CancellationToken cancellationToken)
+        public async Task StopAsync(CancellationToken cancellationToken)
         {
-            _cts?.Cancel();
+            if (_cts != null)
+            {
+                _cts.Cancel();
+            }
+
+            if (_consumerTask != null)
+            {
+                await Task.WhenAny(_consumerTask, Task.Delay(-1, cancellationToken));
+            }
+
             _logger.LogWarning($"{GetType().Name} остановлен.");
-            return Task.CompletedTask;
         }
     }
 }
