@@ -6,28 +6,33 @@ using System.Diagnostics;
 
 namespace KafkaLibrary.Services
 {
-    public abstract class KafkaConsumerHostService<K, M> : IHostedService
+    public abstract class KafkaConsumerHostService<K, M> : IHostedService, IDisposable
     {
         private readonly ILogger _logger;
         private readonly IGatewayMessageHandler<K, M> _handler;
-        private Task _consumerTask;
-        private CancellationTokenSource _cts;
-        private ConsumerConfig _consumerConfig;
+        private readonly ConsumerConfig _consumerConfig;
         private readonly KafkaSubscribeSection _subscribeSection;
         private readonly IProducer<K, M>? _producerForDeadLetter;
 
-        protected KafkaConsumerHostService(ILogger logger, KafkaSubscribeSection subscribeSection, IGatewayMessageHandler<K, M> handler)
+        private Task? _executingTask;
+        private CancellationTokenSource? _cts;
+
+        protected KafkaConsumerHostService(
+            ILogger logger,
+            KafkaSubscribeSection subscribeSection,
+            IGatewayMessageHandler<K, M> handler)
         {
-            _logger = logger;
-            _handler = handler;
-            _subscribeSection = subscribeSection;
-            _consumerConfig = new ConsumerConfig()
+            _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            _handler = handler ?? throw new ArgumentNullException(nameof(handler));
+            _subscribeSection = subscribeSection ?? throw new ArgumentNullException(nameof(subscribeSection));
+
+            _consumerConfig = new ConsumerConfig
             {
-                BootstrapServers = subscribeSection.BootstrapServers,
-                GroupId = subscribeSection.GroupId,
-                AutoOffsetReset = subscribeSection.AutoOffsetReset,
-                EnableAutoCommit = subscribeSection.EnableAutoCommit,
-                AutoCommitIntervalMs = subscribeSection.AutoCommitIntervalMs
+                BootstrapServers = _subscribeSection.BootstrapServers,
+                GroupId = _subscribeSection.GroupId,
+                AutoOffsetReset = _subscribeSection.AutoOffsetReset,
+                EnableAutoCommit = _subscribeSection.EnableAutoCommit,
+                AutoCommitIntervalMs = _subscribeSection.AutoCommitIntervalMs
             };
 
             // Если DeadLetterTopic указан, создаём продюсера для отправки туда сообщений
@@ -43,92 +48,138 @@ namespace KafkaLibrary.Services
 
         public Task StartAsync(CancellationToken cancellationToken)
         {
+            _logger.LogInformation("{Service} начинает запуск.", GetType().Name);
+
             _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _consumerTask = StartConsume(_cts.Token);
-            _logger.LogInformation($"{GetType().Name} запущен.");
+            _executingTask = Task.Factory.StartNew(
+                () => ExecuteAsync(_cts.Token),
+                _cts.Token,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default);
+
             return Task.CompletedTask;
         }
 
-        private async Task StartConsume(CancellationToken cancellationToken)
+        public async Task StopAsync(CancellationToken cancellationToken)
+        {
+            _logger.LogInformation("{Service} начинает остановку.", GetType().Name);
+
+            if (_executingTask != null)
+            {
+                try
+                {
+                    _cts?.Cancel();
+                    await _executingTask.WaitAsync(cancellationToken);
+                    _logger.LogInformation("{Service} успешно остановлен.", GetType().Name);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Ожидание отменено из-за cancellationToken — это нормально при принудительном завершении
+                    _logger.LogWarning("{Service} ожидание завершения задачи прервано из-за отмены токена.", GetType().Name);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "{Service} ошибка при остановке сервиса.", GetType().Name);
+                }
+            }
+
+            Dispose();
+        }
+
+        private async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             using var consumer = new ConsumerBuilder<K, M>(_consumerConfig).Build();
             consumer.Subscribe(_subscribeSection.Topics);
 
             var topicsJoined = string.Join(", ", _subscribeSection.Topics);
-            while (!cancellationToken.IsCancellationRequested)
+            _logger.LogInformation("{Service} запущен и подписан на топики: {Topics}.", GetType().Name, topicsJoined);
+
+            try
             {
-                try
+                while (!stoppingToken.IsCancellationRequested)
                 {
-                    var consumeResult = consumer.Consume(cancellationToken);
-                    
-                    _logger.LogInformation(
+                    try
+                    {
+                        var consumeResult = consumer.Consume(stoppingToken);
+                        if (consumeResult == null)
+                            continue;
+
+                        _logger.LogInformation(
                             "{Service} получено сообщение из топика {Topic} с оффсетом {Offset}.",
                             GetType().Name,
                             consumeResult.Topic,
                             consumeResult.Offset);
 
-                    _logger.LogDebug(
-                        "{Service} сообщение ключ: {Key}, значение: {Value}, partition: {Partition}, offset: {Offset}",
-                        GetType().Name,
-                        consumeResult.Message.Key,
-                        consumeResult.Message.Value,
-                        consumeResult.Partition,
-                        consumeResult.Offset);
-
-                    var sw = Stopwatch.StartNew();
-                    bool processed = await TryProcessWithRetriesAsync(consumeResult.Message, cancellationToken);
-                    sw.Stop();
-
-                    if (processed)
-                    {
-                        _logger.LogInformation(
-                            "{Service} обработка сообщения из топика {Topic} заняла {ElapsedMilliseconds} мс.",
+                        _logger.LogDebug(
+                            "{Service} сообщение ключ: {Key}, значение: {Value}, partition: {Partition}, offset: {Offset}",
                             GetType().Name,
-                            consumeResult.Topic,
-                            sw.ElapsedMilliseconds);
+                            consumeResult.Message.Key,
+                            consumeResult.Message.Value,
+                            consumeResult.Partition,
+                            consumeResult.Offset);
 
-                        if (_consumerConfig.EnableAutoCommit == false)
+                        var sw = Stopwatch.StartNew();
+
+                        bool processed = await TryProcessWithRetriesAsync(consumeResult.Message, stoppingToken);
+
+                        sw.Stop();
+
+                        if (processed)
                         {
-                            try
+                            _logger.LogInformation(
+                                "{Service} обработка сообщения из топика {Topic} заняла {ElapsedMilliseconds} мс.",
+                                GetType().Name,
+                                consumeResult.Topic,
+                                sw.ElapsedMilliseconds);
+
+                            if (_consumerConfig.EnableAutoCommit == false)
                             {
-                                consumer.Commit(consumeResult);
-                                _logger.LogDebug("{Service} коммит оффсета {Offset} выполнен успешно.", GetType().Name, consumeResult.Offset);
-                            }
-                            catch (KafkaException e)
-                            {
-                                _logger.LogError(e, "{Service} ошибка при коммите оффсета {Offset}: {ErrorReason}", GetType().Name, consumeResult.Offset, e.Error.Reason);
+                                try
+                                {
+                                    consumer.Commit(consumeResult);
+                                    _logger.LogDebug("{Service} коммит оффсета {Offset} выполнен успешно.", GetType().Name, consumeResult.Offset);
+                                }
+                                catch (KafkaException e)
+                                {
+                                    _logger.LogError(e, "{Service} ошибка при коммите оффсета {Offset}: {ErrorReason}", GetType().Name, consumeResult.Offset, e.Error.Reason);
+                                }
                             }
                         }
+                        else
+                        {
+                            _logger.LogError("{Service} сообщение из топика {Topic} с оффсетом {Offset} не обработано после {RetryCount} попыток.",
+                                GetType().Name, consumeResult.Topic, consumeResult.Offset, _subscribeSection.RetryCount);
+                        }
                     }
-                    else
+                    catch (ConsumeException e)
                     {
-                        _logger.LogError("{Service} сообщение из топика {Topic} с оффсетом {Offset} не обработано после {RetryCount} попыток.",
-                            GetType().Name, consumeResult.Topic, consumeResult.Offset, _subscribeSection.RetryCount);
+                        _logger.LogError(e, "{Service} ошибка при получении сообщения: {ErrorReason}", GetType().Name, e.Error.Reason);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Ожидаем корректного завершения
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "{Service} необработанное исключение при обработке сообщения.", GetType().Name);
+                        break;
                     }
                 }
-                catch (ConsumeException e)
+            }
+            finally
+            {
+                try
                 {
-                    _logger.LogError(e, "{Service} ошибка при получении сообщения: {ErrorReason}", GetType().Name, e.Error.Reason);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Ожидаем корректного завершения
-                    break;
+                    consumer.Close();
+                    _logger.LogInformation("{Service} Kafka consumer корректно закрыт.", GetType().Name);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "{Service} необработанное исключение при обработке сообщения.", GetType().Name);
-                    break;
+                    _logger.LogError(ex, "{Service} ошибка при закрытии consumer.", GetType().Name);
                 }
-            }
 
-            try
-            {
-                consumer.Close();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Ошибка при закрытии consumer");
+                // Удалён Dispose для _producerForDeadLetter, теперь он в Dispose() класса
             }
         }
 
@@ -214,17 +265,10 @@ namespace KafkaLibrary.Services
             return false;
         }
 
-        public async Task StopAsync(CancellationToken cancellationToken)
+        public void Dispose()
         {
-
-            _cts?.Cancel();
-            
-            if (_consumerTask != null)
-            {
-                await Task.WhenAny(_consumerTask, Task.Delay(-1, cancellationToken));
-            }
-
-            _logger.LogWarning($"{GetType().Name} остановлен.");
+            _cts?.Dispose();
+            _producerForDeadLetter?.Dispose();
         }
     }
 }
