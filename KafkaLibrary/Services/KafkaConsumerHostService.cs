@@ -259,16 +259,18 @@ namespace KafkaLibrary.Services
             return false;
         }
 
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
             _cts?.Dispose();
 
             if (_producerForDeadLetter != null)
             {
                 try
-                {
-                    // Используем синхронный Flush для ожидания отправки сообщений
-                    _producerForDeadLetter.Flush(TimeSpan.FromSeconds(_subscribeSection.KafkaFlushTimeoutSecond));
+                {                    
+                    await Task.Run(() =>
+                    {
+                        _producerForDeadLetter.Flush(TimeSpan.FromSeconds(_subscribeSection.KafkaFlushTimeoutSecond));
+                    });
                 }
                 catch (Exception ex)
                 {
@@ -278,9 +280,7 @@ namespace KafkaLibrary.Services
                 _producerForDeadLetter.Dispose();
             }
 
-            GC.SuppressFinalize(this);
-
-            return ValueTask.CompletedTask;
+            GC.SuppressFinalize(this);            
         }
     }
 }
