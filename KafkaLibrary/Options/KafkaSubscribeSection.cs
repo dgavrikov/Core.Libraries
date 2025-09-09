@@ -15,6 +15,7 @@ namespace KafkaLibrary.Options
         public int RetryTimeOut { get; init; } = 5000;
         public int RetryCount { get; init; } = 10;
         public string? DeadLetterTopic { get; set; } = null;
+        public int KafkaFlushTimeoutSecond { get; init; } = 10;
 
     }
 }

@@ -2,11 +2,14 @@
 using KafkaLibrary.Options;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System;
 using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace KafkaLibrary.Services
 {
-    public abstract class KafkaConsumerHostService<K, M> : IHostedService, IDisposable
+    public abstract class KafkaConsumerHostService<K, M> : IHostedService, IAsyncDisposable
     {
         private readonly ILogger _logger;
         private readonly IGatewayMessageHandler<K, M> _handler;
@@ -35,7 +38,6 @@ namespace KafkaLibrary.Services
                 AutoCommitIntervalMs = _subscribeSection.AutoCommitIntervalMs
             };
 
-            // Если DeadLetterTopic указан, создаём продюсера для отправки туда сообщений
             if (!string.IsNullOrWhiteSpace(_subscribeSection.DeadLetterTopic))
             {
                 var producerConfig = new ProducerConfig
@@ -51,11 +53,12 @@ namespace KafkaLibrary.Services
             _logger.LogInformation("{Service} начинает запуск.", GetType().Name);
 
             _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
             _executingTask = Task.Factory.StartNew(
                 () => ExecuteAsync(_cts.Token),
-                _cts.Token,
+                   _cts.Token,
                 TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+                TaskScheduler.Default).Unwrap();
 
             return Task.CompletedTask;
         }
@@ -74,7 +77,6 @@ namespace KafkaLibrary.Services
                 }
                 catch (OperationCanceledException)
                 {
-                    // Ожидание отменено из-за cancellationToken — это нормально при принудительном завершении
                     _logger.LogWarning("{Service} ожидание завершения задачи прервано из-за отмены токена.", GetType().Name);
                 }
                 catch (Exception ex)
@@ -83,10 +85,10 @@ namespace KafkaLibrary.Services
                 }
             }
 
-            Dispose();
+            await DisposeAsync();
         }
 
-        private async Task ExecuteAsync(CancellationToken stoppingToken)
+        protected async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             using var consumer = new ConsumerBuilder<K, M>(_consumerConfig).Build();
             consumer.Subscribe(_subscribeSection.Topics);
@@ -157,7 +159,6 @@ namespace KafkaLibrary.Services
                     }
                     catch (OperationCanceledException)
                     {
-                        // Ожидаем корректного завершения
                         break;
                     }
                     catch (Exception ex)
@@ -178,8 +179,6 @@ namespace KafkaLibrary.Services
                 {
                     _logger.LogError(ex, "{Service} ошибка при закрытии consumer.", GetType().Name);
                 }
-
-                // Удалён Dispose для _producerForDeadLetter, теперь он в Dispose() класса
             }
         }
 
@@ -205,7 +204,6 @@ namespace KafkaLibrary.Services
 
                     if (attempt > _subscribeSection.RetryCount)
                     {
-                        // Все попытки исчерпаны
                         if (_producerForDeadLetter != null)
                         {
                             try
@@ -217,7 +215,6 @@ namespace KafkaLibrary.Services
                                     Headers = message.Headers
                                 };
 
-                                // Отправляем в DeadLetterTopic
                                 var deliveryResult = await _producerForDeadLetter.ProduceAsync(
                                     _subscribeSection.DeadLetterTopic!,
                                     deadLetterMessage,
@@ -241,7 +238,6 @@ namespace KafkaLibrary.Services
                         return false;
                     }
 
-                    // Если DeadLetterTopic не задан, ждём RetryTimeOut перед следующей попыткой
                     if (string.IsNullOrWhiteSpace(_subscribeSection.DeadLetterTopic))
                     {
                         try
@@ -250,13 +246,11 @@ namespace KafkaLibrary.Services
                         }
                         catch (OperationCanceledException)
                         {
-                            // Отмена задержки — прерываем попытки
                             break;
                         }
                     }
                     else
                     {
-                        // Если DeadLetterTopic задан, сразу прекращаем попытки, т.к. отправим туда
                         break;
                     }
                 }
@@ -265,10 +259,28 @@ namespace KafkaLibrary.Services
             return false;
         }
 
-        public void Dispose()
+        public ValueTask DisposeAsync()
         {
             _cts?.Dispose();
-            _producerForDeadLetter?.Dispose();
+
+            if (_producerForDeadLetter != null)
+            {
+                try
+                {
+                    // Используем синхронный Flush для ожидания отправки сообщений
+                    _producerForDeadLetter.Flush(TimeSpan.FromSeconds(_subscribeSection.KafkaFlushTimeoutSecond));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "{Service} ошибка при Flush продюсера DeadLetterTopic.", GetType().Name);
+                }
+
+                _producerForDeadLetter.Dispose();
+            }
+
+            GC.SuppressFinalize(this);
+
+            return ValueTask.CompletedTask;
         }
     }
 }
