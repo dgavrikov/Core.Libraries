@@ -2,10 +2,7 @@
 using KafkaLibrary.Options;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System;
 using System.Diagnostics;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace KafkaLibrary.Services
 {
@@ -14,7 +11,7 @@ namespace KafkaLibrary.Services
         private readonly ILogger _logger;
         private readonly IGatewayMessageHandler<K, M> _handler;
         private readonly ConsumerConfig _consumerConfig;
-        private readonly KafkaSubscribeSection _subscribeSection;
+        private readonly KafkaSection.ConsumerSection _consumerSection;
         private readonly IProducer<K, M>? _producerForDeadLetter;
 
         private Task? _executingTask;
@@ -22,27 +19,34 @@ namespace KafkaLibrary.Services
 
         protected KafkaConsumerHostService(
             ILogger logger,
-            KafkaSubscribeSection subscribeSection,
+            KafkaSection kafkaSection,
+            string consumerName,
             IGatewayMessageHandler<K, M> handler)
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _handler = handler ?? throw new ArgumentNullException(nameof(handler));
-            _subscribeSection = subscribeSection ?? throw new ArgumentNullException(nameof(subscribeSection));
+            if (kafkaSection == null)
+                throw new ArgumentNullException(nameof(kafkaSection));
+            if (kafkaSection.Consumers == null)
+                throw new ArgumentNullException("kafkaSection.Consumers");
+
+            _consumerSection = (kafkaSection.Consumers?.FirstOrDefault(x => x.Key == consumerName).Value)
+                ?? throw new ArgumentNullException($"Не найдена серкция подписки {nameof(consumerName)}");
 
             _consumerConfig = new ConsumerConfig
             {
-                BootstrapServers = _subscribeSection.BootstrapServers,
-                GroupId = _subscribeSection.GroupId,
-                AutoOffsetReset = _subscribeSection.AutoOffsetReset,
-                EnableAutoCommit = _subscribeSection.EnableAutoCommit,
-                AutoCommitIntervalMs = _subscribeSection.AutoCommitIntervalMs
+                BootstrapServers = kafkaSection.BootstrapServers,
+                GroupId = _consumerSection.GroupId,
+                AutoOffsetReset = _consumerSection.AutoOffsetReset,
+                EnableAutoCommit = _consumerSection.EnableAutoCommit,
+                AutoCommitIntervalMs = _consumerSection.AutoCommitIntervalMs
             };
 
-            if (!string.IsNullOrWhiteSpace(_subscribeSection.DeadLetterTopic))
+            if (!string.IsNullOrWhiteSpace(_consumerSection.DeadLetterTopic))
             {
                 var producerConfig = new ProducerConfig
                 {
-                    BootstrapServers = _subscribeSection.BootstrapServers
+                    BootstrapServers = kafkaSection.BootstrapServers
                 };
                 _producerForDeadLetter = new ProducerBuilder<K, M>(producerConfig).Build();
             }
@@ -91,9 +95,9 @@ namespace KafkaLibrary.Services
         protected async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             using var consumer = new ConsumerBuilder<K, M>(_consumerConfig).Build();
-            consumer.Subscribe(_subscribeSection.Topics);
+            consumer.Subscribe(_consumerSection.Topics);
 
-            var topicsJoined = string.Join(", ", _subscribeSection.Topics);
+            var topicsJoined = string.Join(", ", _consumerSection.Topics);
             _logger.LogInformation("{Service} запущен и подписан на топики: {Topics}.", GetType().Name, topicsJoined);
 
             try
@@ -150,7 +154,7 @@ namespace KafkaLibrary.Services
                         else
                         {
                             _logger.LogError("{Service} сообщение из топика {Topic} с оффсетом {Offset} не обработано после {RetryCount} попыток.",
-                                GetType().Name, consumeResult.Topic, consumeResult.Offset, _subscribeSection.RetryCount);
+                                GetType().Name, consumeResult.Topic, consumeResult.Offset, _consumerSection.RetryCount);
                         }
                     }
                     catch (ConsumeException e)
@@ -186,7 +190,7 @@ namespace KafkaLibrary.Services
         {
             int attempt = 0;
 
-            while (attempt <= _subscribeSection.RetryCount && !cancellationToken.IsCancellationRequested)
+            while (attempt <= _consumerSection.RetryCount && !cancellationToken.IsCancellationRequested)
             {
                 try
                 {
@@ -194,7 +198,7 @@ namespace KafkaLibrary.Services
 
                     _logger.LogDebug("{Service} попытка обработки сообщения, попытка {Attempt}.", GetType().Name, attempt);
 
-                    await _handler.Handle(message, cancellationToken).ConfigureAwait(false);
+                    await _handler.HandleAsync(message, cancellationToken).ConfigureAwait(false);
 
                     return true; // успешно обработано
                 }
@@ -202,7 +206,7 @@ namespace KafkaLibrary.Services
                 {
                     _logger.LogWarning(ex, "{Service} ошибка при обработке сообщения, попытка {Attempt}.", GetType().Name, attempt);
 
-                    if (attempt > _subscribeSection.RetryCount)
+                    if (attempt > _consumerSection.RetryCount)
                     {
                         if (_producerForDeadLetter != null)
                         {
@@ -216,17 +220,17 @@ namespace KafkaLibrary.Services
                                 };
 
                                 var deliveryResult = await _producerForDeadLetter.ProduceAsync(
-                                    _subscribeSection.DeadLetterTopic!,
+                                    _consumerSection.DeadLetterTopic!,
                                     deadLetterMessage,
                                     cancellationToken);
 
                                 _logger.LogWarning("{Service} сообщение отправлено в DeadLetterTopic {DeadLetterTopic} с оффсетом {Offset}.",
-                                    GetType().Name, _subscribeSection.DeadLetterTopic, deliveryResult.Offset);
+                                    GetType().Name, _consumerSection.DeadLetterTopic, deliveryResult.Offset);
                             }
                             catch (Exception dlEx)
                             {
                                 _logger.LogError(dlEx, "{Service} ошибка при отправке сообщения в DeadLetterTopic {DeadLetterTopic}.",
-                                    GetType().Name, _subscribeSection.DeadLetterTopic);
+                                    GetType().Name, _consumerSection.DeadLetterTopic);
                             }
                         }
                         else
@@ -238,11 +242,11 @@ namespace KafkaLibrary.Services
                         return false;
                     }
 
-                    if (string.IsNullOrWhiteSpace(_subscribeSection.DeadLetterTopic))
+                    if (string.IsNullOrWhiteSpace(_consumerSection.DeadLetterTopic))
                     {
                         try
                         {
-                            await Task.Delay(_subscribeSection.RetryTimeOut, cancellationToken);
+                            await Task.Delay(_consumerSection.RetryTimeOut, cancellationToken);
                         }
                         catch (OperationCanceledException)
                         {
@@ -266,10 +270,11 @@ namespace KafkaLibrary.Services
             if (_producerForDeadLetter != null)
             {
                 try
-                {                    
+                {
+                    // Оборачиваем синхронный вызов в задачу и ждем его завершения асинхронно
                     await Task.Run(() =>
                     {
-                        _producerForDeadLetter.Flush(TimeSpan.FromSeconds(_subscribeSection.KafkaFlushTimeoutSecond));
+                        _producerForDeadLetter.Flush(TimeSpan.FromSeconds(_consumerSection.KafkaFlushTimeoutSecond));
                     });
                 }
                 catch (Exception ex)
@@ -280,7 +285,7 @@ namespace KafkaLibrary.Services
                 _producerForDeadLetter.Dispose();
             }
 
-            GC.SuppressFinalize(this);            
+            GC.SuppressFinalize(this);
         }
     }
 }

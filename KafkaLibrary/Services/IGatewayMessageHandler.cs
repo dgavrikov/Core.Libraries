@@ -4,6 +4,6 @@ namespace KafkaLibrary.Services
 {
     public interface IGatewayMessageHandler<K, M>
     {
-        Task Handle(Message<K, M> message, CancellationToken cancellationToken);
+        Task HandleAsync(Message<K, M> message, CancellationToken cancellationToken);
     }
 }
